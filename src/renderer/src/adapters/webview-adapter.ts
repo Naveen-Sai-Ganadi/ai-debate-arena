@@ -198,6 +198,31 @@ function idleFn(sels: Selectors): boolean {
   return true;
 }
 
+// Click the most recent conversation link in the sidebar to reopen it.
+function openLastChatFn(sels: Selectors): { ok: boolean; href?: string } {
+  const vis = (el: Element | null): boolean => {
+    if (!el) return false;
+    const r = (el as HTMLElement).getBoundingClientRect();
+    const s = getComputedStyle(el as HTMLElement);
+    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+  };
+  for (const sel of sels.recentChat) {
+    let all: Element[] = [];
+    try {
+      all = Array.from(document.querySelectorAll(sel));
+    } catch (_e) {
+      continue;
+    }
+    for (const el of all) {
+      if (!vis(el)) continue;
+      const href = (el as HTMLElement).getAttribute?.("href") || "";
+      (el as HTMLElement).click();
+      return { ok: true, href };
+    }
+  }
+  return { ok: false };
+}
+
 function probeFn(sels: Selectors): PaneProbe {
   const vis = (el: Element | null): boolean => {
     if (!el) return false;
@@ -267,6 +292,7 @@ export function makeWebviewAdapter(name: string, el: JsRunner, selectors: Select
     },
     latestReply: () => run<string>(el, latestFn, selectors),
     isIdle: () => run<boolean>(el, idleFn, selectors),
+    openLastChat: () => run<{ ok: boolean; href?: string }>(el, openLastChatFn, selectors),
     probe: () => run<PaneProbe>(el, probeFn, selectors),
   };
 }

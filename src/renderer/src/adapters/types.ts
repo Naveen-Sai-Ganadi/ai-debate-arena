@@ -8,6 +8,8 @@ export interface Adapter {
   latestReply(): Promise<string>;
   /** True when the model is NOT currently generating. */
   isIdle(): Promise<boolean>;
+  /** Open the most recent existing conversation in this pane's sidebar. */
+  openLastChat(): Promise<{ ok: boolean; href?: string }>;
   /** Diagnostic: which selectors currently resolve in this pane. */
   probe(): Promise<PaneProbe>;
 }
@@ -24,6 +26,8 @@ export interface Selectors {
   stopButton: string[];
   /** Assistant message containers; the LAST match is treated as the newest. */
   message: string[];
+  /** Sidebar links to existing conversations; the FIRST match = most recent. */
+  recentChat: string[];
 }
 
 // What the "Check panes" diagnostic reports back for one pane.

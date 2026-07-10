@@ -13,6 +13,9 @@ import {
   RefreshCw,
   ExternalLink,
   X,
+  Plus,
+  FastForward,
+  History,
 } from "lucide-react";
 import { Pane, type WebviewElement } from "./Pane";
 import { SITES, makeWebviewAdapter, type Adapter } from "./adapters";
@@ -66,7 +69,33 @@ export default function App() {
   const [synthesis, setSynthesis] = useState("");
   const [savedPath, setSavedPath] = useState("");
   const [diag, setDiag] = useState("");
+  const [contextInput, setContextInput] = useState("");
+  const [pending, setPending] = useState(0);
   const transcriptRef = useRef<Turn[]>([]);
+  const pendingContextRef = useRef<string[]>([]);
+
+  // Drained once at the top of each turn by the orchestrator (see RunHooks).
+  const drainContext = () => {
+    const c = pendingContextRef.current;
+    if (c.length) {
+      pendingContextRef.current = [];
+      setPending(0);
+    }
+    return c.join("\n\n");
+  };
+
+  function onAddContext() {
+    const c = contextInput.trim();
+    if (!c) return;
+    pendingContextRef.current.push(c);
+    setPending((n) => n + 1);
+    setContextInput("");
+    setStatus(
+      running
+        ? "Context queued — the debate will factor it into the next turn."
+        : "Context added — press Extend to continue the debate with it.",
+    );
+  }
 
   const claudeRef = useRef<WebviewElement>(null);
   const chatgptRef = useRef<WebviewElement>(null);
@@ -158,6 +187,42 @@ export default function App() {
     setDiag(parts.join("\n\n"));
   }
 
+  // Reopen the most recent conversation in each pane (e.g. after restarting the
+  // app), so a prior debate can be retrieved and extended.
+  async function onLoadLastChats() {
+    setStatus("Loading the last chat in each pane…");
+    const p = panes();
+    const order = [
+      ["Claude", p.claude],
+      ["ChatGPT", p.chatgpt],
+      ["Gemini", p.gemini],
+    ] as const;
+    const results = await Promise.all(
+      order.map(([, a]) => a.openLastChat().catch(() => ({ ok: false }))),
+    );
+    await Promise.all(
+      order.map(async ([, a]) => {
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+          try {
+            if ((await a.probe()).composer) return;
+          } catch {
+            /* still loading */
+          }
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      }),
+    );
+    const summary = results.map((r, i) => `${order[i][0]} ${r.ok ? "✓" : "✗"}`).join(" · ");
+    const anyOk = results.some((r) => r.ok);
+    setStatus(
+      `Last chats: ${summary}. ` +
+        (anyOk
+          ? "Add context if you like, then press Extend to continue."
+          : "Couldn't find recent chats — use Check/Dump to tune the sidebar selector."),
+    );
+  }
+
   // The four per-pane nav controls (Back / Forward / Reload / Home).
   function navButtons(ref: React.RefObject<WebviewElement>, homeUrl: string) {
     const safe = (fn: (el: WebviewElement) => void) => () => {
@@ -205,24 +270,32 @@ export default function App() {
     }
   }
 
-  async function onStart() {
+  // Shared runner. `extend=false` starts fresh (resets the panes); `extend=true`
+  // continues the existing debate in place (panes keep their conversation), so a
+  // debate can be extended with new context after it has ended.
+  async function runWith(extend: boolean) {
     if (running) return;
     if (!topic.trim()) {
       setStatus("Enter a topic first.");
       return;
     }
-    setEvents([]);
+    if (!extend) {
+      setEvents([]);
+      transcriptRef.current = [];
+    }
     setSynthesis("");
     setSavedPath("");
-    transcriptRef.current = [];
     setRunning(true);
     const ac = new AbortController();
     abortRef.current = ac;
     try {
-      setStatus("Starting fresh chats in all three panes…");
-      await resetPanes();
-      const result = await runDebate({ topic: topic.trim(), mode, rounds }, panes(), {
+      if (!extend) {
+        setStatus("Starting fresh chats in all three panes…");
+        await resetPanes();
+      }
+      const result = await runDebate({ topic: topic.trim(), mode, rounds, extend }, panes(), {
         signal: ac.signal,
+        drainContext,
         onEvent: (e) => {
           pushEvent(e);
           if (e.type === "status") setStatus(e.message);
@@ -237,14 +310,13 @@ export default function App() {
             }
           }
           if (e.type === "done") {
-            transcriptRef.current = e.transcript;
             setSynthesis(e.synthesis);
-            setStatus("Done — the debate converged.");
+            setStatus(extend ? "Extended — new answer ready." : "Done — the debate converged.");
           }
           if (e.type === "error") setStatus(`Error: ${e.error}`);
         },
       });
-      await saveIfDone(result.transcript, result.synthesis);
+      await saveIfDone(transcriptRef.current, result.synthesis);
     } catch (err) {
       if (err instanceof AbortedError) setStatus("Stopped.");
       else setStatus(`Error: ${err instanceof Error ? err.message : String(err)}`);
@@ -253,6 +325,9 @@ export default function App() {
       abortRef.current = null;
     }
   }
+
+  const onStart = () => runWith(false);
+  const onExtend = () => runWith(true);
 
   function onStop() {
     abortRef.current?.abort();
@@ -418,6 +493,14 @@ export default function App() {
             >
               <RefreshCw className="h-4 w-4" />
             </button>
+            <button
+              className={ICON_BTN}
+              title="Load the last chat into each pane (then Extend)"
+              disabled={running}
+              onClick={() => onManual(onLoadLastChats)}
+            >
+              <History className="h-4 w-4" />
+            </button>
             <button className={ICON_BTN} title="Save transcript" onClick={onSaveTranscript}>
               <SaveIcon className="h-4 w-4" />
             </button>
@@ -436,6 +519,36 @@ export default function App() {
               <span className="text-hairline">·</span>
               <span className="font-mono">{mediations.length} mediations</span>
             </>
+          )}
+        </div>
+
+        {/* Add-context bar — inject extra context at any point, or extend a
+            finished debate with it. */}
+        <div className="flex items-center gap-2 px-4 h-11 border-t border-hairline bg-background/30">
+          <input
+            className={FIELD + " flex-1 min-w-0"}
+            placeholder="Add context to steer the debate — folded into the next turn…"
+            value={contextInput}
+            onChange={(e) => setContextInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") onAddContext();
+            }}
+          />
+          <button
+            className={FIELD + " px-3 hover:bg-accent cursor-pointer inline-flex items-center gap-1.5"}
+            onClick={onAddContext}
+            title="Queue this context for the next turn"
+          >
+            <Plus className="h-3.5 w-3.5" /> Add context{pending > 0 ? ` (${pending})` : ""}
+          </button>
+          {!running && (
+            <button
+              className="h-9 px-4 gap-1.5 inline-flex items-center rounded-md text-sm font-medium btn-primary-gradient hover:brightness-110"
+              onClick={onExtend}
+              title="Continue the debate that's currently in the panes (with any added context)"
+            >
+              <FastForward className="h-3.5 w-3.5 fill-current" /> Extend
+            </button>
           )}
         </div>
 

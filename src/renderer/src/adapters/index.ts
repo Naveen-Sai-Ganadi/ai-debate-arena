@@ -42,6 +42,7 @@ export const SITES: Record<SiteConfig["id"], SiteConfig> = {
         ".font-claude-response-body",
         '[data-testid="assistant-message"]',
       ],
+      recentChat: ['nav a[href*="/chat/"]', 'a[href*="/chat/"]'],
     },
   },
   chatgpt: {
@@ -71,6 +72,7 @@ export const SITES: Record<SiteConfig["id"], SiteConfig> = {
         '[data-message-author-role="assistant"] .prose',
         '[data-message-author-role="assistant"]',
       ],
+      recentChat: ['nav a[href^="/c/"]', 'a[href^="/c/"]'],
     },
   },
   gemini: {
@@ -96,6 +98,12 @@ export const SITES: Record<SiteConfig["id"], SiteConfig> = {
         "message-content .markdown",
         ".markdown-main-panel",
         "message-content",
+      ],
+      recentChat: [
+        '[data-test-id="conversation"]',
+        ".conversation-items-container [role='button']",
+        "conversations-list a",
+        'a[href*="/app/"]',
       ],
     },
   },

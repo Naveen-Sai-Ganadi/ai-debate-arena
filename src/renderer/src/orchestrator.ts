@@ -8,6 +8,7 @@ export interface DebateConfig {
   topic: string;
   mode: Mode;
   rounds: number; // number of debater turns for n-turns; also the safety cap
+  extend?: boolean; // continue an existing debate (don't re-open) instead of starting fresh
 }
 
 export interface Turn {
@@ -46,6 +47,9 @@ export interface RunHooks {
   onEvent?: (e: DebateEvent) => void;
   signal?: AbortSignal;
   timing?: Partial<Timing>;
+  // Return (and clear) any extra context the user has queued. Called once at the
+  // top of each turn so mid-debate context is folded into the next prompt.
+  drainContext?: () => string;
 }
 
 export class AbortedError extends Error {
@@ -65,29 +69,53 @@ const NAME: Record<Speaker, string> = { claude: "CLAUDE", chatgpt: "CHATGPT", ge
 
 // ── prompts ──────────────────────────────────────────────────────────────────
 
-function openingPrompt(topic: string): string {
+function contextBlock(extra: string): string {
+  return extra ? `NEW CONTEXT from the user — factor this in:\n"""\n${extra}\n"""\n\n` : "";
+}
+
+function openingPrompt(topic: string, extra = ""): string {
   return (
     `You are CLAUDE, opening a rigorous debate against ChatGPT that is overseen by ` +
     `a neutral MEDIATOR. The goal is to reach the single best, correct answer ` +
     `through hard argument.\n\n` +
     `TOPIC: ${topic}\n\n` +
+    contextBlock(extra) +
     `State your initial position and argue it clearly, specifically, and concretely. ` +
     `Stay strictly on this topic.`
   );
 }
 
+// Continue an existing debate — the pane still holds the prior conversation.
+function extendPrompt(topic: string, extra: string): string {
+  return (
+    `We are CONTINUING the same ongoing debate on TOPIC: ${topic}. You (CLAUDE) and ` +
+    `ChatGPT have already been arguing, overseen by a MEDIATOR.\n\n` +
+    contextBlock(extra) +
+    `Continue the debate: update, defend, or sharpen your position in light of the ` +
+    `discussion so far${extra ? " and the new context above" : ""}. Be specific and ` +
+    `rigorous. Stay on topic.`
+  );
+}
+
 // The mediator's dynamic instruction replaces any static "attack the flaws"
 // wrapper — Gemini decides what the next speaker should tackle.
-function debaterPrompt(topic: string, otherName: string, other: string, guidance: string): string {
+function debaterPrompt(
+  topic: string,
+  otherName: string,
+  other: string,
+  guidance: string,
+  extra = "",
+): string {
   return (
     `This is a rigorous debate, overseen by a MEDIATOR.\n\n` +
     `TOPIC: ${topic}\n\n` +
     `${otherName} just argued:\n"""\n${other}\n"""\n\n` +
+    contextBlock(extra) +
     `The MEDIATOR directs your next response:\n${guidance || "Respond to their argument."}\n\n` +
-    `Follow the mediator's direction. Engage the disagreements head-on — be ` +
-    `specific and rigorous. Do NOT agree unless you are genuinely convinced by ` +
-    `their reasoning; if you are fully convinced, say so explicitly and state the ` +
-    `answer you now share. Stay on topic.`
+    `Follow the mediator's direction${extra ? " and address the new context" : ""}. Engage ` +
+    `the disagreements head-on — be specific and rigorous. Do NOT agree unless you are ` +
+    `genuinely convinced by their reasoning; if you are fully convinced, say so ` +
+    `explicitly and state the answer you now share. Stay on topic.`
   );
 }
 
@@ -98,6 +126,7 @@ function mediatorPrompt(
   otherName: string,
   otherMsg: string,
   nextName: string,
+  newContext = "",
 ): string {
   return (
     `You are the MEDIATOR of a rigorous debate between CLAUDE and CHATGPT. You are ` +
@@ -105,6 +134,11 @@ function mediatorPrompt(
     `TOPIC: ${topic}\n\n` +
     `${lastName} just argued:\n"""\n${cap(lastMsg)}\n"""\n\n` +
     (otherMsg ? `Earlier, ${otherName} argued:\n"""\n${cap(otherMsg)}\n"""\n\n` : "") +
+    (newContext
+      ? `The user has just introduced NEW CONTEXT:\n"""\n${cap(newContext)}\n"""\n` +
+        `Because new context just arrived, set CONVERGED: NO and direct ${nextName} to ` +
+        `address it.\n\n`
+      : "") +
     `Your job:\n` +
     `1. Decide if CLAUDE and CHATGPT have GENUINELY CONVERGED — no substantive ` +
     `disagreement remains and both would endorse the SAME best answer to the topic. ` +
@@ -200,8 +234,9 @@ async function mediate(
   index: number,
   t: Timing,
   hooks: RunHooks,
+  newContext = "",
 ): Promise<{ mediation: Mediation; turn: Turn }> {
-  const prompt = mediatorPrompt(topic, NAME[last], lastMsg, NAME[next], otherMsg, NAME[next]);
+  const prompt = mediatorPrompt(topic, NAME[last], lastMsg, NAME[next], otherMsg, NAME[next], newContext);
   const turnObj = await turn(gemini, "gemini", index, prompt, t, hooks);
   const mediation = parseMediation(turnObj.text);
   hooks.onEvent?.({ type: "mediation", index, mediation });
@@ -226,9 +261,16 @@ export async function runDebate(
   const emit = (e: DebateEvent) => hooks.onEvent?.(e);
 
   try {
-    // Claude opens.
-    emit({ type: "status", message: "Claude is opening the debate…" });
-    const open = await turn(panes.claude, "claude", 1, openingPrompt(config.topic), t, hooks);
+    // Claude opens (or continues, when extending an existing debate).
+    const openCtx = hooks.drainContext?.() ?? "";
+    emit({
+      type: "status",
+      message: config.extend ? "Claude is continuing the debate…" : "Claude is opening the debate…",
+    });
+    const openPrompt = config.extend
+      ? extendPrompt(config.topic, openCtx)
+      : openingPrompt(config.topic, openCtx);
+    const open = await turn(panes.claude, "claude", 1, openPrompt, t, hooks);
     transcript.push(open);
 
     let claudeMsg = open.text;
@@ -243,6 +285,10 @@ export async function runDebate(
       const lastMsg = last === "claude" ? claudeMsg : gptMsg;
       const otherMsg = last === "claude" ? gptMsg : claudeMsg;
 
+      // Fold in any context the user queued since the last turn.
+      const injected = hooks.drainContext?.() ?? "";
+      if (injected) emit({ type: "status", message: "New context added — factoring it in…" });
+
       emit({ type: "status", message: `Gemini (mediator) reviewing ${NAME[last]}…` });
       const { mediation, turn: medTurn } = await mediate(
         panes.gemini,
@@ -254,6 +300,7 @@ export async function runDebate(
         ++medIndex,
         t,
         hooks,
+        injected,
       );
       transcript.push(medTurn);
 
@@ -264,7 +311,7 @@ export async function runDebate(
         next === "claude" ? panes.claude : panes.chatgpt,
         next,
         debaterTurns + 1,
-        debaterPrompt(config.topic, NAME[last], lastMsg, mediation.guidance),
+        debaterPrompt(config.topic, NAME[last], lastMsg, mediation.guidance, injected),
         t,
         hooks,
       );
