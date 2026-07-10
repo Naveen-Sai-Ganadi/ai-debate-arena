@@ -12,12 +12,14 @@ import {
 // immediately and "idle" (never mid-generation).
 class MockPane implements Adapter {
   readonly name: string;
+  readonly posts: string[] = []; // every message posted to this pane
   private cur = "";
   private i = 0;
   constructor(name: string, private script: string[]) {
     this.name = name;
   }
-  async post(): Promise<void> {
+  async post(text: string): Promise<void> {
+    this.posts.push(text);
     this.cur = this.script[Math.min(this.i, this.script.length - 1)];
     this.i++;
   }
@@ -26,6 +28,9 @@ class MockPane implements Adapter {
   }
   async isIdle(): Promise<boolean> {
     return true;
+  }
+  async openLastChat() {
+    return { ok: true };
   }
   async probe() {
     return { composer: true, send: true, generating: false, messages: this.i, sample: this.cur.slice(0, 80) };
@@ -80,6 +85,32 @@ describe("runDebate (mediated)", () => {
     const meds = events.filter((e) => e.type === "mediation");
     expect(meds).toHaveLength(2);
     expect(res.synthesis).toBe("SYNTH");
+  });
+
+  it("extend + drainContext: continues the debate and folds in user context", async () => {
+    const claude = new MockPane("Claude", ["c1", "c2"]);
+    const chatgpt = new MockPane("ChatGPT", ["g1"]);
+    const gemini = new MockPane("Gemini", ["CONVERGED: NO\nGUIDANCE: a", "SYNTH"]);
+    const panes: Panes = { claude, chatgpt, gemini };
+
+    let ctx: string[] = ["weigh the SECURITY angle"];
+    const drainContext = () => {
+      const c = ctx;
+      ctx = [];
+      return c.join("\n");
+    };
+
+    await runDebate({ topic: "T", mode: "n-turns", rounds: 1, extend: true }, panes, {
+      timing: fastTiming,
+      drainContext,
+      onEvent: () => {},
+    });
+
+    // Extend continues (Claude's opener references continuing, not "opening").
+    expect(claude.posts[0]).toContain("CONTINUING");
+    // The queued context reached a pane (drained at the opening turn).
+    const allPosts = [...claude.posts, ...chatgpt.posts, ...gemini.posts].join("\n");
+    expect(allPosts).toContain("weigh the SECURITY angle");
   });
 
   it("propagates a pre-aborted signal as AbortedError", async () => {
